@@ -1,0 +1,102 @@
+# GoReleaser config for building signed + notarized `tcld` binaries.
+#
+# This repo does NOT vendor tcld's source. The release workflow checks out
+# upstream (github.com/temporalio/tcld) at the tag in ./VERSION into ./upstream
+# and runs GoReleaser from there (`--config` points back at this file). We carry
+# only the build/sign/notarize pipeline, never upstream source.
+#
+# Produced archive names (e.g. tcld_0.55.0_darwin_arm64.tar.gz) are autodetected
+# by mise's `github:` backend, which resolves the right OS/arch asset by name.
+version: 2
+
+project_name: tcld
+
+builds:
+  - id: tcld
+    main: ./cmd/tcld
+    binary: tcld
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      # linux/arm64 isn't a runner target we need; drop to keep the asset set tight.
+      - goos: linux
+        goarch: arm64
+    # Mirror upstream's ldflags so `tcld version` reports the real version/commit/date.
+    ldflags:
+      - -s -w
+      - -X github.com/temporalio/tcld/app.version={{ .Version }}
+      - -X github.com/temporalio/tcld/app.commit={{ .ShortCommit }}
+      - -X github.com/temporalio/tcld/app.date={{ .CommitDate }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    hooks:
+      post:
+        # Sign + notarize each darwin binary with quill (github.com/anchore/quill),
+        # which — unlike GoReleaser's native `notarize` — runs on any platform and
+        # supports an ad-hoc / dry-run mode. Whether we do REAL Developer ID
+        # signing + Apple notarization is controlled by the QUILL_NOTARIZE env var
+        # set by the workflow (from the NOTARIZATION_ENABLED repo variable),
+        # independent of whether this is a snapshot or a published release:
+        #
+        #   • QUILL_NOTARIZE != "true"  → ad-hoc sign + dry-run notarize. No
+        #     cryptographic material, no Apple account, no network call to Apple.
+        #     Used for snapshots AND for real releases until Apple enrollment is
+        #     verified (binaries publish, but Gatekeeper will quarantine them).
+        #   • QUILL_NOTARIZE == "true"  → full Developer ID signing + Apple
+        #     notarization, driven by the QUILL_* credential env vars.
+        #
+        # Non-darwin targets are skipped by the leading `{{ if eq .Os "darwin" }}`
+        # guard (linux needs no signing).
+        #
+        # Real-release credentials (consumed only when QUILL_NOTARIZE == "true"):
+        #   QUILL_SIGN_P12       base64 (or path) of Developer ID Application .p12
+        #   QUILL_SIGN_PASSWORD  password for that .p12
+        #   QUILL_NOTARY_KEY     base64 (or path) of App Store Connect API key (.p8)
+        #   QUILL_NOTARY_KEY_ID  that key's Key ID
+        #   QUILL_NOTARY_ISSUER  App Store Connect Issuer ID (UUID)
+        - cmd: >-
+            {{ if eq .Os "darwin" }}sh -c 'if [ "${QUILL_NOTARIZE:-}" = "true" ]; then
+            quill sign-and-notarize "{{ .Path }}" --dry-run=false --ad-hoc=false -vv;
+            else
+            quill sign-and-notarize "{{ .Path }}" --dry-run=true --ad-hoc=true -vv;
+            fi'{{ else }}true{{ end }}
+          env:
+            - QUILL_LOG_FILE=/tmp/quill-{{ .Target }}.log
+
+archives:
+  - id: tcld
+    ids:
+      - tcld
+    # tcld_0.55.0_darwin_arm64.tar.gz  (name_template drives mise autodetection)
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    files:
+      - LICENSE*
+      - README*
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+# macOS signing + notarization is handled by the quill post-build hook on the
+# `tcld` build above (see comment there), not by GoReleaser's native `notarize`.
+# quill runs cross-platform and supports ad-hoc/dry-run for snapshot builds.
+
+release:
+  # Publish to this repo's GitHub Releases; mise `github:` backend reads from here.
+  github:
+    owner: inflectionbot
+    name: tcld-releaser
+  # Public repo → anonymous downloads, no token needed by consumers.
+  mode: replace
+  draft: false
+  prerelease: auto
+
+changelog:
+  disable: true

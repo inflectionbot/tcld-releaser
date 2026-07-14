@@ -1,0 +1,170 @@
+name: release
+
+# Builds signed + notarized `tcld` binaries from a pinned upstream tag and
+# publishes them to this repo's GitHub Releases (consumed by mise `github:`).
+#
+# Two axes control behavior, independently:
+#
+#   1. PUBLISH vs SNAPSHOT (does a GitHub Release get created?)
+#      • Real release  — push a tag like `v0.55.0` (must match ./VERSION);
+#        GoReleaser publishes the release.
+#      • Snapshot      — workflow_dispatch with `dry_run: true` (the manual
+#        default); builds `--snapshot`, uploads artifacts, does NOT publish.
+#
+#   2. NOTARIZATION on vs off (does quill do REAL Apple Developer ID signing +
+#      notarization, or just ad-hoc/dry-run signing?)
+#      • Gated by the repo variable `NOTARIZATION_ENABLED` (Settings → Secrets
+#        and variables → Actions → Variables). It is OFF unless that variable is
+#        exactly "true". While OFF, EVERY build — including a real, published
+#        tag release — ad-hoc signs with dry-run notarization, so NO Apple
+#        account / QUILL_* secrets are required. This lets us ship usable
+#        releases before Apple Developer enrollment is verified.
+#      • Turn it ON (set the variable to "true" and populate the QUILL_* secrets)
+#        once the Apple Developer ID is available, to get Gatekeeper-passing
+#        notarized binaries. No workflow edit needed — just flip the variable.
+#
+# NOTE: ad-hoc-signed (un-notarized) macOS binaries downloaded from a release
+# will be quarantined by Gatekeeper and require a manual override to run. That's
+# the accepted tradeoff until notarization is enabled.
+#
+# Signing runs via quill (github.com/anchore/quill), which is cross-platform,
+# so this can run on a cheap Linux runner rather than macOS.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Ad-hoc sign + dry-run notarize a snapshot; do not publish."
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # create releases + upload assets (real releases only)
+
+env:
+  # quill version to install. Bump deliberately.
+  QUILL_VERSION: v0.5.1
+
+jobs:
+  release:
+    runs-on: ubuntu-latest # quill is cross-platform; no macOS runner needed
+    steps:
+      - name: Checkout releaser
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve pinned upstream version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Pinned upstream tcld version: ${version}"
+
+      - name: Guard — pushed tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          pushed="${GITHUB_REF#refs/tags/}"
+          pinned="${{ steps.version.outputs.version }}"
+          if [ "${pushed}" != "${pinned}" ]; then
+            echo "::error::Pushed tag '${pushed}' does not match ./VERSION '${pinned}'." \
+                 "Bump VERSION and re-tag so releases track the pinned upstream version."
+            exit 1
+          fi
+
+      - name: Checkout upstream tcld at pinned tag
+        uses: actions/checkout@v4
+        with:
+          repository: temporalio/tcld
+          ref: ${{ steps.version.outputs.version }}
+          path: upstream
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/go.mod
+          cache: false
+
+      - name: Install quill
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/anchore/quill/main/install.sh \
+            | sh -s -- -b "$RUNNER_TEMP/bin" "${QUILL_VERSION}"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Determine mode
+        id: mode
+        env:
+          NOTARIZATION_ENABLED: ${{ vars.NOTARIZATION_ENABLED }}
+        run: |
+          set -euo pipefail
+          # --- publish vs snapshot -------------------------------------------
+          # Snapshot (ad-hoc, no publish) unless this is a real tag push that isn't
+          # explicitly forced into dry-run.
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ inputs.dry_run }}" != "true" ]; then
+            echo "snapshot=false" >> "$GITHUB_OUTPUT"
+            publish="REAL RELEASE (publish)"
+          else
+            echo "snapshot=true" >> "$GITHUB_OUTPUT"
+            publish="SNAPSHOT (no publish)"
+          fi
+
+          # --- notarization on/off (independent of publish) ------------------
+          # Real Apple signing + notarization only when the repo variable
+          # NOTARIZATION_ENABLED is exactly "true". Otherwise quill ad-hoc signs
+          # + dry-run notarizes, needing no Apple account or QUILL_* secrets.
+          if [ "${NOTARIZATION_ENABLED:-}" = "true" ]; then
+            echo "notarize=true" >> "$GITHUB_OUTPUT"
+            notarize="ON (Developer ID sign + Apple notarize)"
+          else
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            notarize="OFF (ad-hoc sign, dry-run notarize — no Apple creds needed)"
+          fi
+
+          echo "Publish mode:  ${publish}"
+          echo "Notarization:  ${notarize}"
+
+      - name: Run GoReleaser (real release — publish)
+        if: steps.mode.outputs.snapshot == 'false'
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          workdir: upstream
+          args: release --clean --config ${{ github.workspace }}/.goreleaser.yaml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Drives the quill hook: "true" => real Developer ID sign + notarize;
+          # anything else => ad-hoc sign + dry-run notarize (no Apple creds).
+          QUILL_NOTARIZE: ${{ steps.mode.outputs.notarize }}
+          # Apple signing + notarization (see README). Only consumed by quill when
+          # QUILL_NOTARIZE is "true"; ignored (and may be empty) otherwise.
+          QUILL_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          QUILL_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+          QUILL_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          QUILL_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          QUILL_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+
+      - name: Run GoReleaser (snapshot — no publish)
+        if: steps.mode.outputs.snapshot == 'true'
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          workdir: upstream
+          args: release --clean --snapshot --config ${{ github.workspace }}/.goreleaser.yaml
+        env:
+          # Snapshots always ad-hoc sign regardless of the variable, but pass the
+          # flag through for consistency (quill sees "false").
+          QUILL_NOTARIZE: "false"
+
+      - name: Upload dry-run artifacts
+        if: steps.mode.outputs.snapshot == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcld-snapshot-dist
+          path: upstream/dist/*.tar.gz
+          if-no-files-found: error

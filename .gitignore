@@ -1,0 +1,10 @@
+# GoReleaser output
+/dist/
+/releases/
+
+# Transient upstream checkout (created by the release workflow)
+/upstream/
+/tcld
+
+# Locally-installed release tooling (goreleaser/quill) for dry-run testing
+/.tool/
